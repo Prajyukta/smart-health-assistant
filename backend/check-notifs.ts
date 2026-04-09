@@ -1,0 +1,1 @@
+﻿import 'dotenv/config'; import { db } from './src/config/firebase'; async function test() { const snapshot = await db.collection('notifications').orderBy('createdAt', 'desc').limit(5).get(); console.log(snapshot.docs.map(doc => doc.data())); process.exit(0); } test();

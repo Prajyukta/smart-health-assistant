@@ -1,0 +1,1 @@
+const fs = require('fs'); const pdfParse = require('pdf-parse'); async function test() { const n = '1775147071797-615551042-WhatsApp Image 2026-03-22 at 1.34.36 AM.pdf'; const buf = fs.readFileSync('uploads/' + n); const data = await pdfParse(buf); console.log('TEXT:', data.text); } test().catch(console.error);

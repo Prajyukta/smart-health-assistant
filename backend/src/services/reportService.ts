@@ -1,0 +1,187 @@
+import { db } from '@/config/firebase'
+import { MedicalReport, ReportAnalysis } from '@/types'
+import { generateId, getCurrentTimestamp } from '@/utils/helpers'
+import { AppError } from '@/middleware/errorHandler'
+import Tesseract from 'tesseract.js'
+import * as path from 'path'
+import * as fs from 'fs'
+const pdfParse = require('pdf-parse')
+import { analyzeWithGPT } from '@/config/ai'
+
+const withTimeout = async <T>(promise: Promise<T>, ms = 5000): Promise<T> => {
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new AppError(503, 'Firestore unreachable. Start Firestore emulator on localhost:8080 or set FIREBASE_SERVICE_ACCOUNT_KEY.')), ms)),
+  ])
+}
+
+export const reportService = {
+  // Upload report
+  async uploadReport(userId: string, file: Express.Multer.File, reportType: string, reportDate?: string): Promise<MedicalReport> {
+    const id = generateId()
+    const now = getCurrentTimestamp()
+    // Support either diskStorage (filename) or memoryStorage
+    const savedFileName = file.filename || `${userId}_${id}_${Math.random().toString(36).substring(7)}`
+
+    const report: MedicalReport = {
+      id,
+      userId,
+      fileName: file.originalname,
+      fileUrl: `/uploads/${savedFileName}`,
+      reportType: reportType as any,
+      uploadDate: now,
+      reportDate: reportDate || now.split('T')[0],
+      analyzed: false,
+      createdAt: now,
+      updatedAt: now,
+    }
+
+    await withTimeout(db.collection('reports').doc(id).set(report))
+    return report
+  },
+
+  // Get all reports for user
+  async getReportsByUserId(userId: string): Promise<MedicalReport[]> {
+    try {
+      const snapshot = await withTimeout(
+        db.collection('reports').where('userId', '==', userId).get()
+      )
+      return snapshot.docs.map(doc => doc.data() as MedicalReport)
+    } catch(e) { return [] }
+  },
+
+  // Extract text from image/PDF using OCR or PDF parse
+  async extractTextFromImage(filePath: string): Promise<string> {
+    try {
+      const ext = path.extname(filePath).toLowerCase()
+      if (ext === '.pdf') {
+        const dataBuffer = fs.readFileSync(filePath)
+        const data = await pdfParse(dataBuffer)
+        if (!data.text || data.text.trim().length < 10) {
+          throw new Error('No text found in PDF. Please upload the original image file (JPG/PNG).')
+        }
+        return data.text
+      } else {
+        const { data: { text } } = await Tesseract.recognize(filePath, 'eng')
+        return text
+      }
+    } catch (error: any) {
+      console.error('Extraction error:', error)
+      throw new AppError(400, error.message || 'Failed to extract text from file')
+    }
+  },
+
+  // Analyze report with AI
+  async analyzeReport(reportId: string): Promise<ReportAnalysis> {
+    const doc = await withTimeout(db.collection('reports').doc(reportId).get())
+    if (!doc.exists) throw new AppError(404, 'Report not found')
+
+    const report = doc.data() as MedicalReport
+
+    // Fetch past reports of the same type to provide history context to the AI
+    let historySummary = ''
+    try {
+      const pastReportsSnapshot = await db.collection('reports')
+        .where('userId', '==', report.userId)
+        .where('reportType', '==', report.reportType)
+        .where('analyzed', '==', true)
+        .orderBy('uploadDate', 'desc')
+        .limit(3)
+        .get()
+      
+      if (!pastReportsSnapshot.empty) {
+        const pastDocs = pastReportsSnapshot.docs.filter(d => d.id !== reportId)
+        if (pastDocs.length > 0) {
+          historySummary = "PREVIOUS REPORTS SUMMARIES:\n" + pastDocs.map(d => {
+            const data = d.data() as MedicalReport
+            return `- Date: ${data.reportDate || data.uploadDate}: ${data.analysis?.summary}`
+          }).join('\n')
+        }
+      }
+    } catch(e) {
+      console.warn('Failed to fetch report history', e)
+    }
+
+    // Extract text from image
+    let extractedText = ''
+    try {
+      if (report.fileUrl) {
+        const filePath = path.join(process.cwd(), report.fileUrl)
+        extractedText = await this.extractTextFromImage(filePath)
+      }
+      
+      if (!extractedText || extractedText.trim() === '') {
+        throw new Error('No text could be extracted from the document. If you uploaded a scanned PDF, please try uploading the original Image (JPG/PNG) instead.')
+      }
+    } catch (error: any) {
+      console.error('Extraction Error:', error)
+      throw new AppError(400, error.message || 'Failed to read text from the uploaded report. Please ensure the document is clear and readable.')
+    }
+
+    let aiResult;
+    try {
+       let jsonString = await analyzeWithGPT(extractedText, report.reportType, historySummary)
+       console.log('AI Response String:', jsonString); // DEBUG
+       // Clean markdown code blocks if the AI wrapped the response in them
+       jsonString = jsonString.replace(/```json/gi, '').replace(/```/g, '').trim()
+       
+       // Find the first { and last } to avoid leading/trailing text generated by AI
+       const startIndex = jsonString.indexOf('{');
+       const endIndex = jsonString.lastIndexOf('}');
+       if (startIndex !== -1 && endIndex !== -1) {
+          jsonString = jsonString.substring(startIndex, endIndex + 1);
+       }
+       
+       aiResult = JSON.parse(jsonString)
+    } catch (err: any) {
+      console.error('AI Parse error:', err.message, err);
+      // Fallback
+      aiResult = {
+        parameters: [],
+        summary: `Failed to analyze ${report.reportType} properly. Showing fallback.`,
+        recommendations: [],
+        concerns: []
+      }
+    }
+
+    const analysis: ReportAnalysis = {
+      id: generateId(),
+      reportId,
+      parameters: aiResult.parameters || [],
+      summary: aiResult.summary || 'Summary unavailable.',
+      recommendations: aiResult.recommendations || [],
+      concerns: aiResult.concerns || [],
+      disclaimer: 'This is an AI-generated analysis and should not be considered as professional medical advice. Please consult a qualified healthcare provider for proper diagnosis and treatment.',
+      analyzedAt: getCurrentTimestamp(),
+    }
+
+    // Update report as analyzed
+    await withTimeout(db.collection('reports').doc(reportId).update({
+      analyzed: true,
+      analysis,
+      updatedAt: getCurrentTimestamp(),
+    }))
+
+    // Save analysis
+    await withTimeout(db.collection('analyses').doc(analysis.id).set(analysis))
+
+    return analysis
+  },
+
+  // Get analysis for report
+  async getAnalysis(reportId: string): Promise<ReportAnalysis | null> {
+    const snapshot = await withTimeout(
+      db.collection('analyses').where('reportId', '==', reportId).limit(1).get()
+    )
+
+    if (snapshot.empty) return null
+    return snapshot.docs[0].data() as ReportAnalysis
+  },
+
+  // Delete report
+  async deleteReport(reportId: string): Promise<void> {
+    await withTimeout(db.collection('reports').doc(reportId).delete())
+  },
+}
+
+export default reportService
